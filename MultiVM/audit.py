@@ -1,4 +1,4 @@
-__version__ = "0.2.9"
+__version__ = "0.3.0"
 import os
 import subprocess
 import datetime
@@ -202,15 +202,26 @@ def ubuntu_checklist():
     ubuntu_update = subprocess.run(
         ["apt", "list", "--upgradable"], capture_output=True, text=True
     )
-    if ubuntu_update.stdout == "":
-        update_needs_fix = False
-        update_comment = "OS updated"
-        update_status = "No further action required."
+    ubuntu_update_list = []
+    if ubuntu_update.returncode != 0:
+        update_needs_fix = None
+        update_comment = (
+            ubuntu_update.stderr.strip() or "Command failed with no error output."
+        )
+        update_status = "unknown value."
     else:
-        update_needs_fix = True
-        update_comment = "There are updates available."
-        update_list = ubuntu_update.stdout.splitlines()
-        update_status = len(update_list)
+        for row in ubuntu_update.stdout.splitlines():
+            if "/" in row:
+                ubuntu_update_list.append(row)
+        update_list_length = len(ubuntu_update_list)
+        if update_list_length >= 1:
+            update_needs_fix = True
+            update_comment = "\n".join(ubuntu_update_list)
+            update_status = "Updates available."
+        else:
+            update_needs_fix = False
+            update_comment = "OS updated"
+            update_status = "No further action required."
 
     ubuntu_results["update"] = {
         "needs_fix": update_needs_fix,
