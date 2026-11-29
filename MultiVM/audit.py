@@ -1,4 +1,4 @@
-__version__ = "0.3.0"
+__version__ = "0.3.1"
 import os
 import subprocess
 import datetime
@@ -216,7 +216,7 @@ def ubuntu_checklist():
         update_list_length = len(ubuntu_update_list)
         if update_list_length >= 1:
             update_needs_fix = True
-            update_comment = "\n".join(ubuntu_update_list)
+            update_comment = f"There are {update_list_length} updates available."
             update_status = "Updates available."
         else:
             update_needs_fix = False
@@ -289,66 +289,69 @@ def centos_checklist():
 
     centos_results = {}
 
-    # Checking access and permissions for SSH and OS configuration
+    # Read the effective sshd configuration once.
+    # sshd -T applies Include files and the "first obtained value wins" rule,
+    # so the result matches what the running server actually uses.
+    # (Pattern ported from ubuntu_checklist.)
+    sshd_options = {}
+    sshd_error = None
     try:
-        centos_sshd = file_verify(SSHD_FILEPATH, "PermitRootLogin", "no")
-        if centos_sshd == "Pass":
-            sshd_needs_fix = False
-            sshd_comment = "PermitRootLogin turned off."
-            sshd_state = "No further action required."
-
+        sshd_t = subprocess.run(["sshd", "-T"], capture_output=True, text=True)
+        if sshd_t.returncode != 0 or not sshd_t.stdout.strip():
+            sshd_error = sshd_t.stderr.strip() or "sshd -T returned no output."
         else:
-            sshd_needs_fix = True
-            sshd_comment = "PermitRootLogin turned on."
-            sshd_state = "Action required."
-
-        centos_results["sshd"] = {
-            "needs_fix": sshd_needs_fix,
-            "comment": sshd_comment,
-            "state": sshd_state,
-        }
+            for line in sshd_t.stdout.splitlines():
+                parts = line.split(maxsplit=1)
+                if len(parts) == 2:
+                    sshd_options[parts[0]] = parts[1].strip()
     except FileNotFoundError as e:
-        centos_results["sshd"] = {
-            "needs_fix": True,
-            "comment": "PermitRootLogin not found.",
-            "state": f"Action required, {e}",
+        sshd_error = f"sshd not found: {e}"
+
+    # Report keys must match the --fix handlers in checker.py:
+    # "sshd" -> PermitRootLogin, "password" -> PasswordAuthentication
+    sshd_checks = {
+        "sshd": ("permitrootlogin", "PermitRootLogin"),
+        "password": ("passwordauthentication", "PasswordAuthentication"),
+    }
+
+    for report_key, (option, label) in sshd_checks.items():
+        value = sshd_options.get(option)
+
+        if sshd_error:
+            needs_fix = None
+            comment = f"Could not read effective sshd config: {sshd_error}"
+            state = "Unknown"
+        elif value is None:
+            needs_fix = None
+            comment = f"{label} not found in sshd -T output."
+            state = "Unknown"
+        elif value == "no":
+            needs_fix = False
+            comment = f"{label} turned off."
+            state = "No further action required."
+        else:
+            needs_fix = True
+            comment = f"{label} is set to '{value}'."
+            state = "Action required."
+
+        centos_results[report_key] = {
+            "needs_fix": needs_fix,
+            "comment": comment,
+            "state": state,
         }
 
+    # Checking OS identity
     try:
         centos = file_verify("/etc/os-release", "NAME", "CentOS")
         centos_results["os"] = centos
     except FileNotFoundError:
         centos_results["os"] = MISSING_FILE
 
-    try:
-        centos_pass = file_verify(SSHD_FILEPATH, "PasswordAuthentication", "no")
-        if centos_pass == "Pass":
-            pass_needs_fix = False
-            pass_comment = "PasswordAuthentication turned off."
-            pass_state = "No further action required."
-        else:
-            pass_needs_fix = True
-            pass_comment = "PasswordAuthentication turned on."
-            pass_state = "Action required."
-
-        centos_results["password"] = {
-            "needs_fix": pass_needs_fix,
-            "comment": pass_comment,
-            "state": pass_state,
-        }
-    except FileNotFoundError as e:
-        centos_results["password"] = {
-            "needs_fix": True,
-            "comment": "PasswordAuthentication not found.",
-            "state": f"Action required, {e}",
-        }
-
     # Verifying Firewall status via firewalld
     try:
         centos_firewalld = subprocess.run(
             ["systemctl", "status", "firewalld"], capture_output=True, text=True
         )
-        print("Firewall status:", centos_firewalld.stdout, file=sys.stderr)
 
         if "active (running)" in centos_firewalld.stdout:
             firewalld_needs_fix = False
@@ -404,14 +407,12 @@ def centos_checklist():
         centos_fail2ban = subprocess.run(
             ["systemctl", "status", "fail2ban"], capture_output=True, text=True
         )
-        print("File2ban status:", centos_fail2ban.stdout, file=sys.stderr)
         centos_split = centos_fail2ban.stdout.splitlines()
         if "could not be found" in centos_fail2ban.stderr:
             fail2ban_needs_fix = True
             fail2ban_comment = "Unit fail2ban.service could not be found."
             fail2ban_active_state = "not installed"
         else:
-            print("Fail2ban installed.", file=sys.stderr)
             fail2ban_needs_fix = True
             fail2ban_comment = (
                 "Could not determine fail2ban status from systemctl output."
@@ -444,24 +445,29 @@ def centos_checklist():
         }
 
     # Checking system update availability via security channel
+    # dnf check-update exit codes (man dnf, EXIT CODES):
+    #   0   -> no updates available
+    #   100 -> updates available
+    #   1   -> the command itself failed (error)
     centos_update = subprocess.run(
         ["dnf", "check-update", "--security"], capture_output=True, text=True
     )
-    print("Update status:", centos_update.stdout, file=sys.stderr)
 
-    if centos_update.returncode == 0:
+    if centos_update.returncode == 100:
+        update_needs_fix = True
+        update_comment = "There are updates available."
+        update_list = [row for row in centos_update.stdout.splitlines() if "/" in row]
+        update_status = f"{len(update_list)} updates available."
+    elif centos_update.returncode == 0:
         update_needs_fix = False
         update_comment = "OS updated"
         update_status = "No further action required."
-    elif centos_update.returncode == 1:
-        update_needs_fix = False
-        update_comment = "Failed during checking process."
-        update_status = "Please check your operating system."
     else:
-        update_needs_fix = True
-        update_comment = "There are updates available."
-        update_list = centos_update.stdout.splitlines()
-        update_status = len(update_list)
+        update_needs_fix = None
+        update_comment = (
+            centos_update.stderr.strip() or "Failed during checking process."
+        )
+        update_status = "unknown value."
 
     centos_results["update"] = {
         "needs_fix": update_needs_fix,
@@ -470,35 +476,52 @@ def centos_checklist():
     }
 
     # Checking if the 'consultant' account has an expiration date set
+    # (Pattern ported from ubuntu_checklist: LC_ALL=C + ValueError handling.)
+    centos_env = dict(os.environ, LC_ALL="C")
     centos_accexpiry = subprocess.run(
-        ["chage", "-l", "consultant"], capture_output=True, text=True
+        ["chage", "-l", "consultant"], capture_output=True, text=True, env=centos_env
     )
     consultant_needs_fix = True
-    consultant_comment = "Could not determin expiration status."
+    consultant_comment = "Could not determine expiration status."
     consultant_status = "Action required, please check if account exists."
-    centos_accsplit = centos_accexpiry.stdout.splitlines()
-    centos_now = datetime.datetime.now()
-    for line in centos_accsplit:
-        if "account expires" in line.lower():
-            if "never" in line.lower():
-                consultant_needs_fix = True
-                consultant_comment = "Fail. Account never expires."
-                consultant_status = "Please set an expiration date."
-            else:
-                centos_colon = line.split(":")
-                centos_index = centos_colon[1]
-                centos_split = centos_index.strip()
-                centos_consultant = datetime.datetime.strptime(
-                    centos_split, "%b %d, %Y"
-                )
-                if centos_consultant >= centos_now:
-                    consultant_needs_fix = False
-                    consultant_comment = "Pass. Account has expiration date set."
-                    consultant_status = f"Account expiration date:{centos_consultant}"
+
+    if centos_accexpiry.returncode != 0 or not centos_accexpiry.stdout.strip():
+        consultant_needs_fix = None
+        consultant_comment = centos_accexpiry.stderr
+        consultant_status = "unknown value."
+    else:
+        centos_accsplit = centos_accexpiry.stdout.splitlines()
+        centos_now = datetime.datetime.now()
+        for line in centos_accsplit:
+            if "account expires" in line.lower():
+                if "never" in line.lower():
+                    consultant_needs_fix = True
+                    consultant_comment = "Fail. Account never expires."
+                    consultant_status = "Please set an expiration date."
                 else:
-                    consultant_needs_fix = False
-                    consultant_comment = "Please check the account and if has expired, please remove it from our system."
-                    consultant_status = f"Account expired:{centos_consultant}"
+                    try:
+                        centos_colon = line.split(":")
+                        centos_index = centos_colon[1]
+                        centos_split = centos_index.strip()
+                        centos_consultant = datetime.datetime.strptime(
+                            centos_split, "%b %d, %Y"
+                        )
+                        if centos_consultant >= centos_now:
+                            consultant_needs_fix = False
+                            consultant_comment = (
+                                "Pass. Account has expiration date set."
+                            )
+                            consultant_status = (
+                                f"Account expiration date:{centos_consultant}"
+                            )
+                        else:
+                            consultant_needs_fix = True
+                            consultant_comment = "Please check the account and if has expired, please remove it from our system."
+                            consultant_status = f"Account expired:{centos_consultant}"
+                    except ValueError as e:
+                        consultant_needs_fix = None
+                        consultant_comment = f"Invalid date format in {e}"
+                        consultant_status = "Error"
 
     centos_results["consultant"] = {
         "needs_fix": consultant_needs_fix,
