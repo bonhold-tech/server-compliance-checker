@@ -1,8 +1,12 @@
-__version__ = "0.3.1"
+__version__ = "1.0.0"
 import os
 import subprocess
 import datetime
 import sys
+
+import pwd
+import grp
+import stat as stat_module
 
 from pathlib import Path
 
@@ -24,6 +28,53 @@ def file_verify(filepath, expected_line, expected_value):
                     else:
                         return "Fail"
         return "Fail"
+
+
+def check_shadow(allowed_modes, allowed_groups):
+    """Check /etc/shadow permissions and ownership.
+
+    allowed_modes: set of acceptable permission triples, e.g. {0o600, 0o640}.
+    allowed_groups: set of acceptable group names (differs between distros).
+    Returns (needs_fix, comment, state) with None when undeterminable.
+    """
+    try:
+        shadow_stat = os.stat("/etc/shadow")
+    except FileNotFoundError as e:
+        return True, f"Cannot access /etc/shadow: {e}", "Error"
+    except PermissionError as e:
+        return None, f"Cannot access /etc/shadow: {e}", "Unknown"
+
+    # Extract only the permission bits (last 9 bits of st_mode),
+    # so special bits (setuid/setgid/sticky) do not affect the result.
+    mode = stat_module.S_IMODE(shadow_stat.st_mode)
+    mode_str = format(mode, "03o")
+
+    try:
+        owner = pwd.getpwuid(shadow_stat.st_uid).pw_name
+    except KeyError:
+        owner = f"uid:{shadow_stat.st_uid}"
+
+    try:
+        group = grp.getgrgid(shadow_stat.st_gid).gr_name
+    except KeyError:
+        group = f"gid:{shadow_stat.st_gid}"
+
+    if mode in allowed_modes and owner == "root" and group in allowed_groups:
+        return (
+            False,
+            f"Restrictions correct ({mode_str}, {owner}:{group}).",
+            "No further action required.",
+        )
+    return (
+        True,
+        (
+            f"Incorrect restrictions: {mode_str} {owner}:{group}. "
+            "Expected mode from "
+            f"{sorted(format(m, '03o') for m in allowed_modes)}, owner root, "
+            f"group in {sorted(allowed_groups)}."
+        ),
+        "Further action required.",
+    )
 
 
 def ubuntu_checklist():
@@ -125,32 +176,14 @@ def ubuntu_checklist():
             "state": "Error",
         }
 
-    # Checking restictiveness of file permissions for /etc/shadow
-    try:
-        ubuntu_shadow = Path("/etc/shadow")
-        ubuntu_perm = os.stat(ubuntu_shadow)
-        ubuntu_restrict = oct(ubuntu_perm.st_mode)[-3:]
-        print("Permissions:", ubuntu_restrict, file=sys.stderr)
-        if "600" in ubuntu_restrict:
-            perm_needs_fix = False
-            perm_comment = "Restrictions correct"
-            perm_state = "No further action required."
-        else:
-            perm_needs_fix = True
-            perm_comment = "Restrictions incorrect, please review it and adjust them as per documentation."
-            perm_state = "Further action required."
-
-        ubuntu_results["restrict"] = {
-            "needs_fix": perm_needs_fix,
-            "comment": perm_comment,
-            "state": perm_state,
-        }
-    except PermissionError as e:
-        ubuntu_results["restrict"] = {
-            "needs_fix": True,
-            "comment": f"Cannot acces /etc/shadow {e}",
-            "state": "Error",
-        }
+    # Checking restrictiveness of file permissions and ownership for /etc/shadow
+    # Ubuntu 20.04 defaults: 0640 root\:shadow. 0400 and 0600 are also safe.
+    ubuntu_results["restrict"] = dict(
+        zip(
+            ("needs_fix", "comment", "state"),
+            check_shadow({0o400, 0o600, 0o640}, {"root", "shadow"}),
+        )
+    )
 
     # Checking fail2ban service operational state
     try:
@@ -375,32 +408,14 @@ def centos_checklist():
             "state": "Error",
         }
 
-    # Checking restictiveness of file permissions for /etc/shadow
-    try:
-        centos_shadow = Path("/etc/shadow")
-        centos_perm = os.stat(centos_shadow)
-        centos_restrict = oct(centos_perm.st_mode)[-3:]
-        if "600" in centos_restrict:
-            perm_needs_fix = False
-            perm_comment = "Restrictions correct"
-            perm_state = "No further action required."
-        else:
-            perm_needs_fix = True
-            perm_comment = "Restrictions incorrect, please review it and adjust them as per documentation."
-            perm_state = "Further action required."
-
-        centos_results["restrict"] = {
-            "needs_fix": perm_needs_fix,
-            "comment": perm_comment,
-            "state": perm_state,
-        }
-
-    except PermissionError as e:
-        centos_results["restrict"] = {
-            "needs_fix": True,
-            "comment": f"Cannot acces /etc/shadow {e}",
-            "state": "Error",
-        }
+    # Checking restrictiveness of file permissions and ownership for /etc/shadow
+    # CentOS Stream 9 may ship 0000 or 0600 root\:root - verify on db01.
+    centos_results["restrict"] = dict(
+        zip(
+            ("needs_fix", "comment", "state"),
+            check_shadow({0o000, 0o400, 0o600}, {"root", "shadow"}),
+        )
+    )
 
     # Checking fail2ban service operational state
     try:
