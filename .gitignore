@@ -222,3 +222,4 @@ audit_reports
 .vagrant
 __pycache__
 MultiVM/audit_reports/
+COMMIT_MSG*.TXT

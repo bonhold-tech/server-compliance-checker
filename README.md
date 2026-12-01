@@ -20,11 +20,13 @@ into a single, repeatable script that adapts itself to whichever OS it's running
 
 1. **Firewall status** - `ufw` (Ubuntu) / `firewalld` (CentOS)
 2. **SSH root login disabled** - `PermitRootLogin no` in the effective sshd
-   configuration (`sshd -T` on Ubuntu; CentOS still reads `/etc/ssh/sshd_config`,
-   see [Known issues](#known-issues))
+   configuration (`sshd -T` on both distributions)
 3. **SSH password authentication disabled** - `PasswordAuthentication no`, read the
    same way as above
-4. **Permissions on sensitive files** - `/etc/shadow` (currently expects exactly `0600`)
+4. **Permissions and ownership on sensitive files** - `/etc/shadow` must be
+   owned by `root` with a known-safe group and one of the accepted permission
+   modes (e.g. `0400`, `0600`, `0640` on Ubuntu; `0000`/`0600` on CentOS - see
+   the sets in `audit.py`)
 5. **Brute-force protection** - `fail2ban` installed and running (on CentOS, requires
    the EPEL repository - the check accounts for this)
 6. **Pending security updates** - `apt list --upgradable` (Ubuntu) / `dnf check-update
@@ -58,7 +60,9 @@ python3 checker.py --json --fix      # also attempt automatic remediation based 
 ```
 
 - The report is saved as `audit_reports/<Mon-DD-YYYY> audit_report.json`.
-- `--fix` reads the report with today's date, so run it together with `--json`.
+- `--fix` reads the report with today's date and refuses to run without it,
+  so run it together with `--json`.
+- `--fix` exits with a non-zero code when any remediation fails.
 - Without `--json`, the results are only printed to the screen.
 
 ## Environment
@@ -79,7 +83,8 @@ to reproduce the test environment.
 ## Tech stack
 
 Python 3.x - standard library only (`os`, `subprocess`, `pathlib`, `json`, `datetime`,
-`smtplib`), plus `python-dotenv` for the optional email notification feature.
+`smtplib`, `ssl`, `pwd`, `grp`), plus `python-dotenv` for the optional email
+notification feature.
 
 ## Project structure
 
@@ -100,8 +105,10 @@ server-compliance-checker/
 
 - Credentials (SMTP login for `--notify`) live exclusively in `.env`, which is
   git-ignored. `.env.example` documents the required variables without real values.
-- `--fix` creates a `.bak` copy of `sshd_config` before editing it (see
-  [Known issues](#known-issues) - the backup can be overwritten).
+- `--fix` creates a unique `.bak` copy of `sshd_config` before editing it, then
+  validates the result with `sshd -t` and only reloads the daemon when the
+  validation passes.
+- The SMTP connection used by `--notify` verifies the server certificate.
 - Follows the principle of least privilege: the `deploy` and `consultant` accounts
   above are scoped to the minimum access needed for their role.
 
@@ -109,43 +116,30 @@ server-compliance-checker/
 
 An external review (Docker lab on Ubuntu 20.04, Ubuntu 24.04 and CentOS Stream 9,
 October 2026) found several false results and unsafe behaviours in v0.2.6.
-Fixes are in progress. Current status:
+Current status after the v0.4.0 fixes:
 
-### Fixed (Ubuntu)
+### Fixed
 
-- Disabled UFW was reported as active (`"active"` matched inside `"inactive"`).
-- SSH checks read only `/etc/ssh/sshd_config`, so inline comments, `Include`
-  files and the first-value-wins rule could produce a false pass. Ubuntu now
-  uses the effective configuration from `sshd -T`.
-- The account expiry check crashed the whole audit under a non-English locale.
-  `chage` now runs with `LC_ALL=C`, and an unknown date format only affects
-  this check. An expired account is now reported as `needs_fix: true`.
-- When a check cannot determine the state (for example, the audit runs
-  without root), it now reports `needs_fix: null` with the reason, instead of
-  a pass or a fail.
-
-### Not fixed yet
-
-- **CentOS (db01):** the SSH, locale and "unknown state" fixes above are not
-  ported yet. The old checks are still in place.
-- **Updates:** on Ubuntu, `apt list --upgradable` always prints a header line
-  (`Listing... Done`), which is counted as an update, so a fully updated system
-  reports `needs_fix: true` with a count of 1. `apt` errors with empty output are
-  reported as "OS updated". On CentOS, a failed `dnf check-update` gives
-  `needs_fix: false`.
-- **/etc/shadow:** only the exact mode `600` passes (stricter `400` fails), and
-  the file owner is not checked.
-- **`--fix`:**
-  - sshd is not reloaded after changing `sshd_config`, so password login
-    keeps working until the next restart;
-  - the second `sed -i.bak` overwrites the first backup;
-  - exit codes of remediation commands are not checked;
-  - it reads the report file named with today's date (missing file → crash,
-    old report → unnecessary changes);
-  - the report path is hard-coded to the author's home directory;
-  - it edits only the main `sshd_config`, so an override in
-    `/etc/ssh/sshd_config.d/` is not fixed.
-- **`--notify`:** the SMTP connection does not verify the server certificate.
+- UFW status false positive (`"active"` matched inside `"inactive"`).
+- SSH checks read the effective configuration via `sshd -T` on **both**
+  distributions (Include files, `Match` blocks, first-value-wins).
+- The account expiry check is locale-safe (`LC_ALL=C`) and a bad date format
+  only affects this check. An expired account is reported as `needs_fix: true`.
+- Undeterminable checks report `needs_fix: null` with the reason.
+- Updates on Ubuntu: the localized `Listing...` header is filtered out
+  (only lines containing `/` are counted) and `apt` failures report
+  `needs_fix: null` instead of "OS updated".
+- Updates on CentOS: `dnf check-update` exit codes are classified correctly
+  (100 -> updates available, 0 -> up to date, other -> `null`).
+- `/etc/shadow`: permission modes are compared exactly against a per-distro
+  allowlist (no substring matching), and owner/group are now verified.
+- `--fix`: sshd config is validated with `sshd -t` and the daemon reloaded
+  after edits; each fix gets a unique `.bak` backup; exit codes of all
+  remediation commands are checked and the script exits non-zero on failure;
+  it refuses to run without a report generated today; all paths are relative
+  to the script, not hard-coded to the author's home directory.
+- `--notify`: the SMTP connection now verifies the server certificate
+  (`ssl.create_default_context()`).
 
 ### Known limitations (by design, for now)
 
@@ -155,6 +149,11 @@ Fixes are in progress. Current status:
   jail is active.
 - **SSH `Match` blocks:** `sshd -T` shows global settings. Options set only
   inside a `Match` block are not evaluated.
+- **`--fix` and sshd_config.d:** the fix edits only the main
+  `/etc/ssh/sshd_config`, so an override in `/etc/ssh/sshd_config.d/` is not
+  fixed.
+- **Empty `apt` output:** if `apt list --upgradable` returns code 0 with a
+  completely empty output, the check reports "OS updated" instead of `null`.
 
 Do not use this tool as the only source of truth for production audits yet.
 
@@ -168,4 +167,5 @@ Do not use this tool as the only source of truth for production audits yet.
   distributed reporting pipeline across multiple servers
 
 ## License
+
 MIT
